@@ -1,0 +1,28 @@
+---
+- name: Instalar Trivy (Repo Oficial Actualizado)
+  hosts: servidores
+  become: yes
+  tasks:
+    - name: Instalar dependencias
+      apt:
+        name: [apt-transport-https, gnupg, ca-certificates]
+        state: present
+        update_cache: yes
+
+    - name: Descargar y preparar la llave GPG
+      get_url:
+        url: https://aquasecurity.github.io/trivy-repo/deb/public.key
+        dest: /usr/share/keyrings/trivy-archive-keyring.gpg
+        mode: '0644'
+
+    - name: Añadir el repositorio oficial
+      apt_repository:
+        repo: "deb [signed-by=/usr/share/keyrings/trivy-archive-keyring.gpg] https://aquasecurity.github.io/trivy-repo/deb generic main"
+        state: present
+        filename: trivy
+        update_cache: yes
+
+    - name: Instalar Trivy
+      apt:
+        name: trivy
+        state: present

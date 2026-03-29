@@ -1,0 +1,314 @@
+---
+# =====================================================================
+# CIS Docker Benchmark v1.8.0 - Sección 3 daemon configuration files
+# Perfil LVL 1 + LVL 2
+# =====================================================================
+
+# Los módulos se escribirán con su ruta completa, como ansible.builtin.copy,
+# para evitar conflictos con posibles módulos de terceros.
+
+- name: "CIS Docker Benchmark - Sección 3: permisos y ownership de ficheros"
+  hosts: servidores
+  become: yes # Ejecuta como root (sudo)
+
+  vars:
+    docker_service_path: ""
+    docker_socket_unit_path: ""
+
+  # Tareas
+  tasks:
+
+    # El benchmark exige explicitamente que se descubra la ruta dinámica
+    - name: "Obtener ruta real de docker.service"
+      ansible.builtin.command: systemctl show -p FragmentPath docker.service
+      register: docker_service_fragment
+      changed_when: false
+
+    - name: "Parsear ruta de docker.service"
+      ansible.builtin.set_fact:
+        docker_service_path: "{{ docker_service_fragment.stdout | regex_replace('^FragmentPath=', '') }}"        
+
+    - name: "Obtener ruta real de docker.socket"
+      ansible.builtin.command:  systemctl show -p FragmentPath docker.socket
+      register: docker_socket_fragment
+      changed_when: false
+
+    - name: "Parsear ruta de docker.socket"
+      ansible.builtin.set_fact:
+        docker_socket_unit_path: "{{ docker_socket_fragment.stdout | regex_replace('^FragmentPath=', '') }}"
+    
+    # 3.1 - docker.service ownership: root:root (Nivel 1, Automatizado)
+    # 3.2 - docker.service permissions: 644 o más restrictivos (Nivel 1, Automatizado)
+
+    - name: "3.1/3.2 — docker.service: ownership root:root y permisos 644"
+      ansible.builtin.file:
+        path: "{{ docker_service_path }}"
+        owner: root
+        group: root
+        mode: '0644'
+      when: docker_service_path != ""
+
+    # 3.3 - docker.socket ownership: root:root (Nivel 1, Automatizado)
+    # 3.4 - docker.socket permissions: 644 o más restrictivos (Nivel 1, Automatizado)
+    # Fichero de UNIDAD SYSTEMD, NO socket Unix /var/run/docker.sock
+
+    - name: "3.3/3.4 — docker.socket (unidad systemd): ownership root:root y permisos 644"
+      ansible.builtin.file:
+        path: "{{ docker_socket_unit_path }}"
+        owner: root
+        group: root
+        mode: '0644'
+      when: docker_socket_unit_path != ""
+
+    # 3.5 - /etc/docker ownership: root:root (Nivel 1, Automatizado)
+    # 3.6 - /etc/docker permissions: 755 o más restrictivos (Nivel 1, Automatizado)
+
+    - name: "3.5/3.6 — /etc/docker: ownership root:root y permisos 755"
+      ansible.builtin.file:
+        path: /etc/docker
+        owner: root
+        group: root
+        mode: '0755'
+        state: directory
+
+    # 3.7 - Registry certs ownership: root:root (Nivel 1, Manual)
+    # 3.8 - Registry certs permissions: 444 (Nivel 1, Manual)
+    # Solo aplica si existen certificados de registros privados
+
+    - name: "Verificar si existen certificados de registros privados"
+      ansible.builtin.find:
+        paths: /etc/docker/certs.d
+        recurse: yes
+        file_type: file
+      register: registry_certs
+      failed_when: false
+
+    - name: "3.7/3.8 — Registry certs: ownership root:root y permisos 444"
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        owner: root
+        group: root
+        mode: '0444'
+      loop: "{{ registry_certs.files | default([]) }}"
+      when: registry_certs.files is defined and registry_certs.files | length > 0
+
+    # 3.9-3.14 - TLS CA cert, server cert, server key
+    # Solo aplica si se usa TLS para acceso remoto al daemon Docker
+
+    # En principio comentado porque no se usa TLS.
+
+    # - name: "3.9/3.10 - TLS CA cert: ownership root:root y permisos 444"
+    #   file:
+    #     path: /etc/docker/certs/ca.pem     # Puede variar la ruta
+    #     owner: root
+    #     group: root
+    #     mode: '0444'
+
+    # - name: "3.13/3.14 - Server key: ownership root:root y  permisos 400"
+    #   file:
+    #     path: /etc/docker/certs/server-key.pem       # Puede variar la ruta
+    #     owner: root
+    #     group: docker
+    #     mode: '400'
+
+    # 3.15 - Docker socket Unix (/var/run/docker.sock) ownership: root:docker (Nivel 1, Automated)
+    # 3.16 - Docker socket Unix permissions: 660 (Nivel 1, Automated)
+
+    - name: "3.15/3.16 - /var/run/docker.sock: ownership root:docker y permisos 660"
+      ansible.builtin.file:
+        path: /var/run/docker.sock
+        owner: root
+        group: docker
+        mode: '0660'
+
+    # 3.17 - daemon.json ownership: root:root (Nivel 2, Manual)
+    # 3.18 - daemon.json permissions: 644 (Nivel 2, Manual)
+    # La tarea copy usa become:yes por lo que el fichero se crea como root.
+    # Se declaran owner, group y mode explícitamente para no depender del umask.
+
+    - name: "3.17/3.18 - /etc/docker/daemon.json: configuración + ownership root:root y permisos 644"
+      copy:
+        dest: /etc/docker/daemon.json
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          {
+            "icc": false,
+            "no-new-privileges": true,
+            "userland-proxy": false,
+            "live-restore": true,
+            "userns-remap": "default",
+            "log-driver": "json-file",
+            "log-opts": {
+              "max-size": "10m",
+              "max-file": "3"
+            },
+            "default-ulimits": {
+              "nofile": {
+                "Name": "nofile",
+                "Hard": 64000,
+                "Soft": 64000
+              }
+            }
+          }
+      notify: Reiniciar Docker
+
+    # 3.19 - /etc/default/docker ownership: root:root (Nivel 2, Manual)
+    # 3.20 - /etc/default/docker permissions: 644 (Nivel 2, Manual)
+    # Puede ser que el archivo en Ubuntu no exista con instalación desde repo oficial.
+
+    - name: "Verificar si existe /etc/default/docker"
+      ansible.builtin.stat:
+        path: /etc/default/docker
+      register: etc_default_docker
+
+    - name: "3.19/3.20 - /etc/default/docker: ownership root:root y permisos 644"
+      ansible.builtin.file:
+        path: /etc/default/docker
+        owner: root
+        group: root
+        mode: '0644'
+      when: etc_default_docker.stat.exists
+
+    # 3.21 - /etc/sysconfig/docker permissions: 644 (Nivel 2, Manual)
+    # 3.22 - /etc/sysconfig/docker ownership: root:root (Nivel 2, Manual)
+    # En Ununtu no existe, es para otro tipo de distribuciones.
+
+    - name: "Verificar si existe /etc/sysconfig/docker"
+      ansible.builtin.stat:
+        path: /etc/sysconfig/docker
+      register: etc_sysconfig_docker
+    
+    - name: "3.21/3.22 - /etc/sysconfig/docker: ownership root:root y permisos 644"
+      ansible.builtin.file:
+        path: /etc/sysconfig/docker
+        owner: root
+        group: root
+        mode: '0644'
+      when: etc_sysconfig_docker.stat.exists
+
+    # 3.23 - Containerd socket ownership: root:root (Nivel 1, Automated)
+    # 3.24 - Containerd socket permissions: 660 (Nivel 1, Automated)
+    # /run/containerd/containerd.sock, NO /var/run/docker.sock
+
+    - name: "Verificar si existe el socket containerd"
+      ansible.builtin.stat:
+        path: /run/containerd/containerd.sock
+      register: containerd_sock
+
+    - name: "3.23/3.24 - /run/containerd/containerd.sock: ownership root:root y permisos 660"
+      ansible.builtin.file:
+        path: /run/containerd/containerd.sock
+        owner: root
+        group: root
+        mode: '0660'
+      when: containerd_sock.stat.exists
+
+    # Sección 1.1.x - Reglas de auditoría (auditd)
+    
+    - name: "1.1.3-1.1.18 - Reglas de auditoría para Docker (auditd)"
+      ansible.builtin.copy:
+        dest: /etc/audit/rules.d/docker.rules
+        owner: root
+        group: root
+        mode: '0640'
+        content: |
+          # CIS Docker Benchmark v1.8.0 — Sección 1.1 (audit rules)
+          # 1.1.3  — Docker daemon binary
+          -w /usr/bin/docker -p rwxa -k docker
+          # 1.1.4  — /run/containerd
+          -w /run/containerd -p rwxa -k docker
+          # 1.1.5  — /var/lib/docker
+          -w /var/lib/docker -p rwxa -k docker
+          # 1.1.6  — /etc/docker
+          -w /etc/docker -p rwxa -k docker
+          # 1.1.7  — docker.service (unidad systemd)
+          -w /usr/lib/systemd/system/docker.service -p rwxa -k docker
+          # 1.1.8  — containerd.sock
+          -w /run/containerd/containerd.sock -p rwxa -k docker
+          # 1.1.9  — docker.sock
+          -w /var/run/docker.sock -p rwxa -k docker
+          # 1.1.10 — /etc/default/docker
+          -w /etc/default/docker -p rwxa -k docker
+          # 1.1.11 — /etc/docker/daemon.json
+          -w /etc/docker/daemon.json -p rwxa -k docker
+          # 1.1.12 — /etc/containerd/config.toml
+          -w /etc/containerd/config.toml -p rwxa -k docker
+          # 1.1.13 — /etc/sysconfig/docker (RHEL/CentOS, puede no existir en Ubuntu)
+          -w /etc/sysconfig/docker -p rwxa -k docker
+          # 1.1.14 — /usr/bin/containerd
+          -w /usr/bin/containerd -p rwxa -k docker
+          # 1.1.15 — /usr/bin/containerd-shim (FALTABA en el script original)
+          -w /usr/bin/containerd-shim -p rwxa -k docker
+          # 1.1.16 — /usr/bin/containerd-shim-runc-v1 (FALTABA en el script original)
+          -w /usr/bin/containerd-shim-runc-v1 -p rwxa -k docker
+          # 1.1.17 — /usr/bin/containerd-shim-runc-v2 (FALTABA en el script original)
+          -w /usr/bin/containerd-shim-runc-v2 -p rwxa -k docker
+          # 1.1.18 — /usr/bin/runc
+          -w /usr/bin/runc -p rwxa -k docker
+      notify: Reiniciar Auditd
+
+    # Asegurar que el daemon no expone TCP. Se usa override en /etc/systemd/system/ 
+    # para que las actualizaciones no sobreescriban el fichero.
+
+    - name: "Crear directorio override para docker.service"
+      ansible.builtin.file:
+        path: /etc/systemd/system/docker.service.d
+        owner: root
+        group: root
+        mode: '0755'
+        state: directory
+
+    - name: "Asegurar que Docker no expone TCP"
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/docker.service.d/override.conf
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          [Service]
+          ExecStart=
+          ExecStart=/usr/bin/dockerd -H fd:// --containerd=/run/containerd/containerd.sock
+      notify: Recargar systemd y reiniciar Docker      
+
+    - name: "Asegurar permisos correctos en Socket de Docker"
+      ansible.builtin.file:
+        path: /var/run/docker.sock
+        owner: root
+        group: docker
+        mode: '0660'
+
+    # AppArmor - sección 5.2
+
+    - name: "Verificar si AppArmor está disponible"
+      ansible.builtin.stat:
+        path: /etc/apparmor.d/docker
+      register: apparmor_docker
+
+    - name: "5.2 - Asegurar que el perfil AppArmor docker-default está cargado"
+      ansible.builtin.command: aa-enforce docker-default
+      when: apparmor_docker.stat.exists
+      changed_when: false
+      failed_when: false
+
+  handlers:
+    - name: Reiniciar Docker
+      service:
+        name: docker
+        state: restarted
+
+    - name: Reiniciar Auditd
+      service:
+        name: auditd
+        state: restarted
+
+    - name: Recargar systemd y reiniciar Docker
+      block:
+        - name: Recargar daemon systemd
+          systemd:
+            daemon_reload: yes
+        - name: Reiniciar Docker tras reload
+          ansible.builtin.service:
+            name: docker
+            state: restarted

@@ -1,0 +1,69 @@
+---
+- name: Hardening del Kernel y Red (Versión Completa)
+  hosts: servidores
+  become: yes
+  tasks:
+    - name: "Kernel: Configuración de red segura (sysctl)"
+      sysctl:
+        name: "{{ item.name }}"
+        value: "{{ item.value }}"
+        state: present
+        reload: yes
+      loop:
+        # Lo que ya tenías
+        - { name: 'net.ipv4.conf.all.accept_redirects', value: '0' }
+        - { name: 'net.ipv4.conf.all.send_redirects', value: '0' }
+        - { name: 'net.ipv4.conf.all.log_martians', value: '1' }
+        - { name: 'net.ipv4.icmp_echo_ignore_broadcasts', value: '1' }
+        - { name: 'net.ipv4.conf.all.rp_filter', value: '1' }
+        # Mejoras para KRNL-6000 (Ataques de enrutamiento)
+        - { name: 'net.ipv4.conf.all.accept_source_route', value: '0' }
+        - { name: 'net.ipv6.conf.all.accept_redirects', value: '0' }
+        - { name: 'net.ipv4.tcp_syncookies', value: '1' } # Protección contra inundación SYN
+        - { name: 'kernel.kptr_restrict', value: '2' }
+        - { name: 'fs.suid_dumpable', value: '0' }
+        - { name: 'kernel.core_uses_pid', value: '1' }
+        - { name: 'kernel.sysrq', value: '0' }
+        - { name: 'kernel.unprivileged_bpf_disabled', value: '1' }
+        - { name: 'net.core.bpf_jit_harden', value: '2' }
+        - { name: 'kernel.perf_event_paranoid', value: '3' }
+        - { name: 'dev.tty.ldisc_autoload', value: '0' }
+        - { name: 'fs.protected_fifos', value: '2' }
+        - { name: 'net.ipv4.conf.default.accept_source_route', value: '0' }
+        - { name: 'net.ipv4.conf.default.log_martians', value: '1' }
+        # Lynis recomienda poner el value en 0, pero Docker lo necesita en 1 para tener conectividad de red
+        # - { name: 'net.ipv4.conf.all.forwarding', value: '0' } 
+
+    - name: "NETW-3200: Deshabilitar protocolos de red innecesarios"
+      kernel_blacklist:
+        name: "{{ item }}"
+        state: present
+      loop:
+        - dccp
+        - sctp
+        - rds
+        - tipc
+
+    - name: "KRNL-5820: Desactivar volcados de memoria (core dumps)"
+      lineinfile:
+        path: /etc/security/limits.conf
+        line: "{{ item }}"
+        state: present
+      loop:
+        - "* hard core 0"
+        - "* soft core 0"
+
+    - name: "Restringir el acceso a dmesg (KRNL-5622)"
+      sysctl:
+        name: kernel.dmesg_restrict
+        value: '1'
+        state: present
+        reload: yes
+    
+    # No compatible con Docker porque necesita cargar módulos del Kernel dinámicamente.
+    # - name: "KRNL-6000: Deshabilitar carga de módulos del kernel"
+    #   sysctl:
+    #     name: kernel.modules_disabled
+    #     value: '1'
+    #     state: present
+    #     reload: yes

@@ -1,0 +1,110 @@
+---
+- name: Instalación y Configuración de Herramientas de Defensa (Actualizado)
+  hosts: servidores
+  become: yes
+  tasks:
+    - name: "Instalar paquetes de seguridad recomendados"
+      apt:
+        name: 
+          - fail2ban
+          - debsums
+          - aide
+          - libpam-tmpdir
+          - apt-show-versions
+        state: present
+        update_cache: yes
+
+    - name: "DEB-0880: Configurar Fail2Ban (Crear jail.local)"
+      copy:
+        src: /etc/fail2ban/jail.conf
+        dest: /etc/fail2ban/jail.local
+        remote_src: yes
+        force: no  # No lo sobrescribe si ya existe
+
+    - name: "FINT-4350: Inicializar base de datos de AIDE"
+      command: aideinit
+      async: 1200
+      poll: 10
+      args:
+        creates: /var/lib/aide/aide.db.new.gz
+      # Nota: aideinit tarda un poco, es normal.
+      register: aide_init_result
+
+    - name: "FINT-4350: Mover la base de datos inicial a la activa"
+      shell: |
+        if [ -f /var/lib/aide/aide.db.new.gz ]; then
+          cp /var/lib/aide/aide.db.new.gz /var/lib/aide/aide.db.gz
+        elif [ -f /var/lib/aide/aide.db.new ]; then
+          cp /var/lib/aide/aide.db.new /var/lib/aide/aide.db
+        fi
+      args:
+        executable: /bin/bash
+      register: aide_db_setup
+
+    - name: "Asegurar que los servicios críticos estén activos"
+      service:
+        name: "{{ item }}"
+        state: started
+        enabled: yes
+      loop:
+        - fail2ban
+        - auditd
+
+    - name: "PKGS-7370: Verificar integridad de paquetes con debsums"
+      shell: debsums -c
+      register: debsums_result
+      failed_when: false
+      changed_when: false
+
+    - name: "FINT-4402: configurar AIDE con SHA256/SHA512"
+      lineinfile:
+        path: /etc/aide/aide.conf
+        regexp: '^Checksums'
+        line: 'Checksums = sha256+sha512+rmd160+tiger'
+
+    - name: "Configurar jail de SSH en Fail2ban con puerto correcto"
+      copy:
+        dest: /etc/fail2ban/jail.d/sshd.local
+        content: |
+          [sshd]
+          enabled = true
+          port = 2222
+          filter = sshd
+          logpath = /var/log/auth.log
+          maxretry = 3
+          bantime = 3600
+          findtime = 600
+      notify: Reiniciar Fail2ban
+
+    - name: "MAIL-8818: Ocultar banner de Postfix"
+      lineinfile:
+        path: /etc/postfix/main.cf
+        regex: '^smtpd_banner'
+        line: 'smtpd_banner = $myhostname ESMTP'
+      notify: Reiniciar Postfix
+
+    - name: "MAIL-8820: Deshabilitar comando VRFY en Postfix"
+      lineinfile:
+        path: /etc/postfix/main.cf
+        regex: '^disable_vrfy_command'
+        line: 'disable_vrfy_command = yes'
+      notify: Reiniciar Postfix
+
+    - name: "Configurar cron para actualización diaria de AIDE"
+      cron:
+        name: "AIDE integrity check"
+        hour: "3"
+        minute: "0"
+        job: "/usr/bin/aide --check | mail -s 'AIDE Report' root"
+        user: root
+
+  handlers:
+    - name: Reiniciar Fail2ban
+      service:
+        name: fail2ban
+        state: restarted
+    
+    - name: Reiniciar Postfix
+      service:
+        name: postfix
+        state: restarted

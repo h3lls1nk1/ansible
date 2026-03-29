@@ -1,0 +1,82 @@
+---
+- name: Hardening de Cuentas y Políticas (Versión Completa)
+  hosts: servidores
+  become: yes
+  tasks:
+    # --- Lo que ya tenías ---
+    - name: "AUTH-9328: Definir umask 027"
+      lineinfile:
+        path: /etc/login.defs
+        regexp: '^UMASK'
+        line: 'UMASK           027'
+
+    - name: "AUTH-9286: Configurar caducidad de contraseñas"
+      lineinfile:
+        path: /etc/login.defs
+        regexp: "{{ item.regexp }}"
+        line: "{{ item.line }}"
+      loop:
+        - { regexp: '^PASS_MAX_DAYS', line: 'PASS_MAX_DAYS   90' }
+        - { regexp: '^PASS_MIN_DAYS', line: 'PASS_MIN_DAYS   7' }
+
+    - name: "AUTH-9230: Aumentar rondas de hashing"
+      lineinfile:
+        path: /etc/login.defs
+        regexp: '^SHA_CRYPT_MIN_ROUNDS'
+        line: 'SHA_CRYPT_MIN_ROUNDS 5000'
+
+    # --- Nuevas mejoras de seguridad ---
+    - name: "AUTH-9262: Instalar librerías para complejidad de contraseñas"
+      apt:
+        name: libpam-pwquality
+        state: present
+
+    - name: "Configurar requisitos de contraseña (mínimo 12 caracteres, mayúsculas, números)"
+      lineinfile:
+        path: /etc/security/pwquality.conf
+        regexp: "{{ item.regexp }}"
+        line: "{{ item.line }}"
+      loop:
+        - { regexp: '^#?minlen', line: 'minlen = 12' }
+        - { regexp: '^#?minclass', line: 'minclass = 3' }
+        - { regexp: '^#?lcredit', line: 'lcredit = -1' }
+        - { regexp: '^#?ucredit', line: 'ucredit = -1' }
+        - { regexp: '^#?dcredit', line: 'dcredit = -1' }
+
+    - name: "AUTH-9282: Aplicar caducidad a cuentas existentes sin fecha de expiración"
+      shell: |
+        for user in $(awk -F: '$3 >= 1000 && $1 != "nobody" {print $1}' /etc/passwd); do
+          chage --maxdays 90 --mindays 7 --warndays 14 $user
+        done
+      changed_when: false
+
+    - name: "AUTH-9229: Configurar pam_faillock preauth"
+      lineinfile:
+        path: /etc/pam.d/common-auth
+        regexp: 'pam_faillock.so preauth'
+        line: "auth required pam_faillock.so preauth silent audit deny=5 unlock_time=900"
+        insertbefore: BOF
+
+    - name: "AUTH-9229: Configurar pam_faillock authfail"
+      lineinfile:
+        path: /etc/pam.d/common-auth
+        regexp: 'pam_faillock.so authfail'
+        line: "auth required pam_faillock.so authfail audit deny=5 unlock_time=900"
+
+    - name: "Umask segura en bash.bashrc"
+      lineinfile:
+        path: /etc/bash.bashrc
+        regexp: '^umask'
+        line: 'umask 027'
+    
+    - name: "Umask segura en /etc/profile"
+      lineinfile:
+        path: /etc/profile
+        regexp: '^umask'
+        line: 'umask 027'
+
+    - name: "Configurar PASS_WARN_AGE en login.defs"
+      lineinfile:
+        path: /etc/login.defs
+        regexp: '^PASS_WARN_AGE'
+        line: 'PASS_WARN_AGE    14'

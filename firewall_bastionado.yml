@@ -1,0 +1,64 @@
+---
+- name: "Configuración de Firewall Perimetral"
+  hosts: servidores
+  become: yes
+
+  tasks:
+    - name: "NETW-3200: Instalar UFW si no está presente"
+      apt:
+        name: ufw
+        state: present
+
+    - name: "Configurar política por defecto: Denegar entrada"
+      ufw: 
+        state: enabled
+        policy: deny
+        direction: incoming
+    
+    - name: "Configurar política por defecto: Permitir salida"
+      ufw:
+        state: enabled
+        policy: allow
+        direction: outgoing
+
+    - name: "Permitir SSH (Puerto 2222) - IMPORTANTE"
+      ufw: 
+        rule: allow
+        port: '2222'
+        proto: tcp
+    
+    - name: "Denegar SSH (Puerto 22) - IMPORTANTE"
+      ufw: 
+        rule: allow
+        port: '22'
+        proto: tcp
+        delete: yes
+
+    # Los servidores serán para despliegues de entornos Web 
+    # por lo que será necesario permitir tráfico en puertos
+    # como el 80 HTTP y el 443 HTTPS
+    - name: "Permitir HTTP"
+      ufw:
+        rule: allow
+        port: '80'
+        proto: tcp
+    
+    - name: "Permitir HTTPS"
+      ufw:
+        rule: allow
+        port: '443'
+        proto: tcp
+
+    - name: "FIRE-4513: Limitar intentos SSH para prevenir fuerza bruta"
+      ufw:
+        rule: limit 
+        port: '22'
+        proto: tcp
+
+    - name: "Logging de UFW activado"
+      ufw:
+        logging: 'on'
+
+    - name: "Deshabilitar iptables legacy si existe (para evitar conflictos)"
+      command: update-alternatives --set iptables /usr/sbin/iptables-nft
+      ignore_errors: yes
