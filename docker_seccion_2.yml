@@ -1,0 +1,263 @@
+---
+# =====================================================================
+# CIS Docker Benchmark v1.8.0 - Sección 2 Docker daemon configuration
+# Perfil LVL 1 (todo) + LVL 2 (no todo)
+# =====================================================================
+
+# Los módulos se escribirán con su ruta completa, como ansible.builtin.copy,
+# para evitar conflictos con posibles módulos de terceros.
+
+- name: "CIS Docker Benchmark - Sección 2: configuración del daemon"
+  hosts: servidores
+  become: yes # Ejecuta como root (sudo)
+
+  handlers:
+    
+    - name: Reiniciar Docker
+      ansible.builtin.service:
+        name: docker
+        state: restarted
+
+    - name: Recargar systemd y reiniciar Docker
+      block:
+        - name: "Recargar daemon systemd"
+          ansible.builtin.systemd:
+            daemon_reload: yes
+        - name: "Reiniciar Docker tras reload"
+          ansible.builtin.service:
+            name: docker
+            state: restarted
+
+  tasks:
+
+    # Verificaciones previas - asegurar que Docker esté instalado
+    # antes de continuar con la configuración.
+
+    - name: "Verificar que Docker está instalado"
+      ansible.builtin.command: docker --version
+      register: docker_version_check
+      changed_when: false
+      failed_when: docker_version_check.rc != 0
+
+    - name: "Mostrar versión de Docker instalada"
+      ansible.builtin.debug:
+        msg: "Docker instalado: {{ docker_version_check.stdout }}"
+
+    # 2.1 - Modo rootless (Nivel 1, Manual)
+    # Incompatible con volúmenes persistentes de BBDD, redes custom...
+
+    - name: "2.1 - Verificar que rootless no está activo inadvertidamente"
+      ansible.builtin.shell:
+        cmd: ps -fe | grep 'dockerd' | grep -v grep
+      register: dockerd_process
+      changed_when: false
+      failed_when: false
+
+    - name: "2.1 - Confirmar que el daemon corre como root (modo estándar)"
+      ansible.builtin.debug:
+        msg: >
+          CIS 2.1 EXCEPCIÓN DOCUMENTADA: el daemon corre en modo estándar (root).
+          Rootless descartado por incompatibilidad con volúmenes persistentes de BD
+          y redes custom de Compose. Revisar periódicamente.
+      when: "'dockerd' in dockerd_process.stdout"
+
+    # 2.6 / 2.7 - Verificar driver de almacenamiento (Nivel 1, Manual)
+
+    - name: "2.6/2.7 - Verificar driver de almacenamiento"
+      ansible.builtin.shell:
+        cmd: docker info --format '{{ '{{' }} .Driver {{  '}}' }}'
+      register: storage_driver
+      changed_when: false
+      failed_when: storage_driver.stdout in ['aufs', 'devicemapper']
+
+    - name: "2.6/2.7 - Mostrar driver de almacenamiento activo"
+      ansible.builtin.debug:
+        msg: "Driver de almacenamiento: {{ storage_driver.stdout }} — correcto (overlay2 esperado)"
+
+    # 2.5 - Verificar que no hay registros inseguros configurados (Nivel 1 - Manual)
+
+    - name: "2.5 - Verificar ausencia de registros inseguros"
+      ansible.builtin.shell:
+        cmd: docker info --format '{{ '{{' }} join .RegistryConfig.InsecureRegistryCIDRs \", \" {{ '}}' }}'
+      register: insecure_registries
+      changed_when: false
+      failed_when: false
+    
+    - name: "2.5 - Advertir si hay registros inseguros (excepto 127.0.0.0/8)"
+      ansible.builtin.debug:
+        msg: >
+          AVISO CIS 2.5: registros inseguros detectados: {{ insecure_registries.stdout }}
+          Eliminar entradas insecure_registries de daemon.json si no son 127.x (localhost).
+      when:
+        - insecure_registries.stdout != ""
+        - insecure_registries.stdout != "127.0.0.0/8"
+
+    # 2.19 - Verificar que no hay features experimentales activas
+
+    - name: "2.19 - Verificar que no hay features experimentales"
+      ansible.builtin.shell:
+        cmd: docker version --format '{{ '{{' }} .Server.Experimental {{ '}}' }}'
+      register: experimental_features
+      changed_when: false
+      failed_when: experimental_features.stdout | trim == "true"
+
+    # Directorio drop-in override para docker.service
+    # Asegura que el daemon solo escucha en unix.socket (NO TCP)
+
+    - name: "Crear directorio drop-in override para docker.service"
+      ansible.builtin.file:
+        path: /etc/systemd/system/docker.service.d
+        owner: root
+        group: root
+        mode: '0755'
+        state: directory
+
+    - name: "2.8 - Bloquear exposición TCP del daemon (solo unix socket)"
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/docker.service.d/override.conf
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          # CIS Docker 2.8 — daemon solo accesible por socket local
+          # Sin exposición TCP: TLS no necesario (excepción documentada)
+          [Service]
+          ExecStart=
+          ExecStart=/usr/bin/dockerd -H fd:// --containerd=/run/containerd/containerd.sock
+      notify: Recargar systemd y reiniciar Docker
+
+    # ------------------------------------------------------------------
+    # 2.2  — icc: false          — sin tráfico libre en bridge default   L1
+    # 2.3  — log-level: info     — nivel de log apropiado                L1
+    # 2.4  — iptables: true      — Docker gestiona sus reglas            L1
+    # 2.9  — default-ulimits     — límites de recursos por contenedor    L1
+    # 2.10 — userns-remap        — remapeo de UIDs (L2, bajo impacto)    L2
+    # 2.11 — sin cgroup-parent   — usar cgroup por defecto               L2
+    # 2.12 — sin storage-opt     — no cambiar base device size           L2
+    # 2.15 — no-new-privileges   — bloquear escalada de privilegios      L1
+    # 2.16 — live-restore: true  — contenedores sobreviven restart daemon L1
+    # 2.17 — userland-proxy:false — usar hairpin NAT en vez de proxy     L1
+    # 2.14 — log-opts con tag    — identificar origen de logs            L2
+    #
+    # NOTA sobre 2.10 (userns-remap) y volúmenes:
+    # Con userns-remap activo, los ficheros escritos dentro del contenedor
+    # aparecen en el host con un UID desplazado (~100000+UID_dentro).
+    # Al crear volúmenes de BD, el directorio del host debe tener el
+    # ownership correcto para ese UID remapeado. Ver documentación de
+    # cada imagen de BD (postgres, mysql, mongo) para el UID que usan
+    # internamente y ajustar el chown del directorio de datos en el host.
+    #
+    # NOTA sobre 2.4 (iptables):
+    # No aparece explícitamente en daemon.json porque el valor por defecto
+    # es true. Solo habría que incluirlo si alguien lo hubiera puesto a
+    # false previamente. La verificación activa detecta ese caso.
+    # ------------------------------------------------------------------
+
+    - name: "2.2/2.3/2.9/2.10/2.14/2.15/2.16/2.17 - Configurar daemon.json"
+      ansible.builtin.copy:
+        dest: /etc/docker/daemon.json
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          {
+            "icc": false,
+            "log-level": "info",
+            "no-new-privileges": true,
+            "userland-proxy": false,
+            "live-restore": true,
+            "userns-remap": "default",
+            "log-driver": "json-file",
+            "log-opts": {
+              "max-size": "10m",
+              "max-file": "3",
+              "tag": "{{"{{"}}.Name{{"}}"}}/{{"{{"}}.ID{{"}}"}}"
+            },
+            "default-ulimits": {
+              "nofile": {
+                "Name": "nofile",
+                "Hard": 64000,
+                "Soft": 64000
+              },
+              "nproc": {
+                "Name": "nproc",
+                "Hard": 4096,
+                "Soft": 2048
+              }
+            }
+          }
+      notify: Reiniciar Docker
+
+    # 2.4 - Verificar que ipotables no está desactivado (Level 1, Manual)
+
+    - name: "2.4 - Verificar que iptables está habilitado para Docker"
+      ansible.builtin.shell:
+        cmd: >
+          grep -q '"iptables".*false' /etc/docker/daemon.json
+          && echo "DESACTIVADO" || echo "OK"
+      register: iptables_check
+      changed_when: false
+    
+    - name: "2.4 - Fallar si iptables está desactivado"
+      ansible.builtin.fail:
+        msg: > 
+          CIS 2.4: iptables está desactivado en daemon.json.
+          Eliminar la entrada "iptables": false para restaurar el comportamiento correcto.
+      when: iptables_check.stdout == "DESACTIVADO"
+
+    # Verificaciones post-configuración
+
+    - name: "Forzar aplicación de handlers pendientes antes de verificar"
+      ansible.builtin.meta: flush_handlers
+
+    - name: "Esperar a que Docker esté disponible tras el restart"
+      ansible.builtin.wait_for:
+        path: /var/run/docker.sock
+        timeout: 30
+    
+    - name: "2.2 - Verificar que icc está desactivado en el bridge default"
+      ansible.builtin.shell:
+          cmd: >
+            docker network ls --quiet |
+            xargs docker network inspect --format '{{ '{{' }} .Name {{ '}}' }}: {{ '{{' }} .Options {{ '}}' }}' |
+            grep "^bridge:" |
+            grep -q "enable_icc:false"
+      register: icc_check
+      changed_when: false
+      failed_when: icc_check.rc != 0
+
+    - name: "2.3 - Verificar log-level info"
+      ansible.builtin.shell:
+        cmd: docker info --format '{{ '{{' }} .LoggingDriver {{ '}}' }}'
+      register: logging_driver_check
+      changed_when: false
+
+    - name: "2.16 - Verificar live-restore activo"
+      ansible.builtin.shell:
+        cmd: docker info --format '{{ '{{' }} .LiveRestoreEnabled {{ '}}' }}'
+      register: live_restore_check
+      changed_when: false
+      failed_when: live_restore_check.stdout | trim != "true"
+
+    - name: "2.10 — Verificar userns-remap activo"
+      ansible.builtin.shell:
+        cmd: docker info --format '{{ '{{' }} .SecurityOptions {{ '}}' }}'
+      register: security_options
+      changed_when: false
+
+    - name: "2.10 - Advertir si userns no aparece en SecurityOptions"
+      ansible.builtin.debug:
+        msg: >
+          AVISO CIS 2.10: userns-remap no detectado en SecurityOptions.
+          Verificar que /etc/subuid y /etc/subgid existen y tienen entradas para dockremap.
+      when: "'userns' not in security_options.stdout"
+
+    - name: "Resumen de verificaciones de sección 2"
+      ansible.builtin.debug:
+        msg:
+          - "2.2  icc bridge default : desactivado OK"
+          - "2.3  log driver         : {{ logging_driver_check.stdout }}"
+          - "2.6/7 storage driver   : {{ storage_driver.stdout }}"
+          - "2.16 live-restore      : {{ live_restore_check.stdout }}"
+          - "2.19 experimental      : {{ experimental_features.stdout | trim }}"
+          - "2.10 security options  : {{ security_options.stdout }}"

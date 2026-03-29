@@ -1,0 +1,239 @@
+---
+# =====================================================================
+# CIS Docker Benchmark v1.8.0 - Sección 4 Container images y builds
+# Perfil LVL 1 (todo) + LVL 2 (no todo)
+# =====================================================================
+
+# Los módulos se escribirán con su ruta completa, como ansible.builtin.copy,
+# para evitar conflictos con posibles módulos de terceros.
+
+- name: "CIS Docker Benchmark - Sección 4: imágenes y construcción"
+  hosts: servidores
+  become: yes
+
+  vars:
+    allowed_container_users: []
+    trivy_skip_images: []
+
+  tasks:
+
+    # 4.1 - Usuario no root en contenedores (Nivel 1, Manual)
+    # Verifica que los contenedores en ejecución no corren como root
+
+    - name: "4.1 - Obtener lista de contenedores en ejecución"
+      ansible.builtin.shell:
+        cmd: docker ps --quiet
+      register: running_containers
+      changed_when: false
+      failed_when: false
+
+    - name: "4.1 - Verificar usuario de cada contenedor"
+      ansible.builtin.shell:
+        cmd: >
+          docker inspect --format
+          '{% raw %}{{.Name}}: User={{.Config.User}}{% endraw %}'
+          {{ running_containers.stdout_lines | join(' ') }}
+      register: container_users
+      changed_when: false
+      failed_when: fallo
+      when: running_containers.stdout != ""
+
+    - name: "4.1 - Advertir contenedores corriendo como root (User vacío = root)"
+      ansible.builtin.debug:
+        msg: |
+          AVISO CIS 4.1: los siguientes contenedores pueden estar corriendo como root
+          (User vacío en Config significa que usan el usuario por defecto de la imagen,
+          habitualmente root si el Dockerfile no especifica USER):
+          {{ container_users.stdout_lines | select('search', 'User=$') | list }}
+          Revisar Dockerfiles y añadir instrucción USER <uid-no-root>.
+      when:
+        - running_containers.stdout != ""
+        - container_users.stdout_lines | select('search', 'User=$') | list | length > 0
+
+    # 4.2 - Imágenes de confianza (Nivel 1, Manual)
+
+    - name: "4.2 - Listar imágenes locales para auditoría de origen"
+      ansible.builtin.shell:
+        cmd: docker images --format "{% raw %}{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.CreatedAt}}{% endraw %}"
+      register: local_images
+      changed_when: false
+      failed_when: false
+
+    - name: "4.2 - Mostrar inventario de imágenes para revisión manual"
+      ansible.builtin.debug:
+        msg: |
+          CIS 4.2 - Imágenes locales existentes (revisar que todas proceden de registros de confianza):
+          {{ local_images.stdout_lines }}
+
+    # 4.4 - Escaneo de vulnerabilidades con Trivy (Nivel 1, Manual)
+
+    - name: "4.4 - Escanear imágenes locales con Trivy (severidad HIGH y CRITICAL)"
+      ansible.builtin.shell:
+        cmd: >
+          trivy image
+          --severity HIGH,CRITICAL
+          --exit-code 0
+          --no-progress
+          --format table
+          {{ item }}
+      loop: "{{ local_images.stdout_lines | map('regex_replace', '\t.*', '') | list }}"
+      register: trivy_results
+      changed_when: false
+      failed_when: false
+      when:
+        - local_images.stdout_lines | length > 0
+        - item not in trivy_skip_images
+        - "'<none>' not in item"
+
+    - name: "4.4 - Mostrar resultados de Trivy por imagen"
+      ansible.builtin.debug:
+        msg: |
+          === Trivy: {{ item.item }} ===
+          {{ item.stdout }}
+      loop: "{{ trivy_results.results | default([]) }}"
+      when: item.stdout is defined and item.stdout != ""
+      loop_control:
+        label: "{{ item.item }}"
+
+    # 4.5 - Docker Content Trust habilitado (Nivel 2, Manual)
+
+    - name: "4.5 - Habilitar Docker Content Trust en el entorno del sistema"
+      ansible.builtin.lineinfile:
+        path: /etc/environment
+        regexp: '^DOCKER_CONTENT_TRUST='
+        line: 'DOCKER_CONTENT_TRUST=1'
+        create: yes
+        owner: root
+        group: root
+        mode: '0644'
+
+    - name: "4.5 - Habilitar Docker Content Trust para sesiones de root (sudoers env)"
+      ansible.builtin.lineinfile:
+        path: /etc/profile.d/docker-content-trust.sh
+        regex: '^export DOCKER_CONTENT_TRUST='
+        line: 'export DOCKER_CONTENT_TRUST=1'
+        create: yes
+        owner: root
+        group: root
+        mode: '0644'
+
+    # 4.6 - HEALTHCHECK de imágenes (Nivel 1, Manual)
+    # Detecta imágenes locales sin HEALTHCHECK definido
+
+    - name: "4.6 - Verificar imágenes locales sin HEALTHCHECK"
+      ansible.builtin.shell:
+        cmd: >
+          docker inspect
+          --format '{% raw %}{{.RepoTags}}: Healthcheck={{.Config.Healthcheck}}{% endraw %}'
+          $(docker images --quiet | sort -u)
+      register: healthcheck_audit
+      changed_when: false
+      failed_when: false
+      when: local_images.stdout_lines | length > 0
+    
+    - name: "4.6 - Advetir imágenes sin HEALTHCHECK"
+      ansible.builtin.debug:
+        msg: |
+          AVISO CIS 4.6: imágenes sin HEALTHCHECK definido:
+          {{ healthcheck_audit.stdout_lines | select('search', 'Healthcheck=<nil>') | list }}
+          Añadir instrucción HEALTHCHECK en los Dockerfiles correspondientes.
+      when:
+        - healthcheck_audit.stdout_lines is defined
+        - healthcheck_audit.stdout_lines | select('search', 'Healthcheck=<nil>') | list | length > 0
+
+    # 4.8 - setuid/setgid en imágenes (Nivel 2, Manual)
+    # Busca binarios con setuid/setgid en imágenes locales
+
+    - name: "4.8 - Auditar binarios setuid/setgid en imágenes locales"
+      ansible.builtin.shell:
+        cmd: >
+          docker run --rm --entrypoint=sh {{ item }}
+          -c "find / -xdev \( -perm -4000 -o -perm -2000 \) -type f 2>/dev/null"
+      loop: "{{ local_images.stdout_lines | map('regex_replace', '\t.*', '') | list }}"
+      register: setuid_audit
+      changed_when: false
+      failed_when: false
+      when:
+        - local_images.stdout_lines | length > 0
+        - "'<none>' not in item"
+      loop_control:
+        label: "{{ item }}"
+
+    - name: "4.8 - Mostrar binarios setuid/setgid encontrados"
+      ansible.builtin.debug:
+        msg: |
+          CIS 4.8 — Imagen {{ item.item }}:
+          Binarios setuid/setgid: {{ item.stdout_lines | default(['ninguno']) }}
+      loop: "{{ setuid_audit.results | default([]) }}"
+      when:
+        - item.stdout is defined
+        - item.stdout != ""
+      loop_control:
+        label: "{{ item.item }}"
+    
+    # 4.10 - Secrets en imágenes (Nivel 1, Manual)
+
+    - name: "4.10 - Auditar variables de entorno en imágenes (posibles secrets)"
+      ansible.builtin.shell:
+        cmd: >
+          docker inspect
+          --format '{% raw %}{{.RepoTags}}: {{.Config.Env}}{% endraw %}'
+          $(docker images --quiet | sort -u)
+      register: env_audit
+      changed_when: false
+      failed_when: false
+      when: local_images.stdout_lines | length > 0
+
+    - name: "4.10 - Advertir variables de entorno con nombres sospechosos"
+      ansible.builtin.debug:
+        msg: |
+          AVISO CIS 4.10: revisar estas imágenes por posibles secrets en variables de entorno:
+          {{ env_audit.stdout_lines | select('search', '(?i)(password|secret|token|key|api_key|passwd)') | list }}
+      when:
+        - env_audit.stdout_lines is defined
+        - env_audit.stdout_lines | select('search', '(?i)(password|secret|token|key|api_key|passwd)') | list | length > 0
+
+    # CONTROLES DE POLÍTICA NO AUTOMATIZABLES
+    # SOLO DOCUMENTACIÓN
+
+    - name: "4.3/4.7/4.9/4.11/4.12 - Instalar hadolint para linting de Dockerfiles"
+      ansible.builtin.get_url:
+        url: https://github.com/hadolint/hadolint/releases/latest/download/hadolint-Linux-x86_64
+        dest: /usr/local/bin/hadolint
+        mode: '0755'
+        owner: root
+        group: root
+
+    - name: "4.3/4.7/4.9 - Buscar Dockerfiles en el sistema"
+      ansible.builtin.find:
+        paths:
+          - /opt
+          - /srv
+          - /home
+        patterns: "Dockerfile*"
+        recurse: yes
+      register: dockerfiles_found
+      failed_when: false
+    
+    - name: "4.3/4.7/4.9 - Ejecutar hadolint sobre Dockerfiles encontrados"
+      ansible.builtin.shell:
+        cmd: hadolint --format tty {{ item.path }}
+      loop: "{{ dockerfiles_found.files | default([]) }}"
+      register: hadolint_results
+      changed_when: false
+      failed_when: false
+      loop_control:
+        label: "{{ item.path }}"
+
+    - name: "4.3/4.7/4.9 - Mostrar advertencias de hadolint"
+      ansible.builtin.debug:
+        msg: |
+          hadolint — {{ item.item.path }}:
+          {{ item.stdout }}
+      loop: "{{ hadolint_results.results | default([]) }}"
+      when:
+        - item.stdout is defined
+        - item.stdout != ""
+      loop_control:
+        label: "{{ item.item.path }}"
+        
